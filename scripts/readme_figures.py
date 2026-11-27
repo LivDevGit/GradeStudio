@@ -7,8 +7,8 @@ URL, page in docs/images/photos.json; none of them is in the training set;
 missing ones are downloaded into data/readme_photos). Writes docs/images/*.jpg
 and docs/images/CREDITS.md.
 
-  editor.jpg   original | the AI editor's top 3 (GradeNet-L v4)
-  local.jpg    original | one LUT per photo (GradeNet v1) | GradeNet-L v4, same look
+  editor.jpg   original | the AI editor's top 3 (GradeNet-L v8)
+  local.jpg    original | one LUT per photo (GradeNet v1) | GradeNet-L v8, same look
   match.jpg    photo | reference | global transfer | content-aware (DINOv2) | MatchNet-L
 
 Usage: python scripts/readme_figures.py
@@ -102,7 +102,7 @@ def main() -> None:
         if not (PHOTOS / f"{pid}.jpg").exists():
             urllib.request.urlretrieve(c["image"] + "?w=1080&q=90&fm=jpg", PHOTOS / f"{pid}.jpg")
     img = {pid: load_rgb(PHOTOS / f"{pid}.jpg").to(dev) for pid in meta}
-    gl = load("runs/grade_local_v4/best.pt", LocalGradeNet, dev, cond_dim=len(STYLES))
+    gl = load("runs/grade_local_v8/best.pt", LocalGradeNet, dev, cond_dim=len(STYLES))
     v1 = load("runs/grade_v1/best.pt", GradeNet, dev, n_styles=len(STYLES))
     ml = load("runs/match_local_v2/best.pt", MatchLocalNet, dev)
     used = set()

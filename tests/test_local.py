@@ -84,3 +84,66 @@ def test_halo_flags_position_switches_not_edges():
     assert float(halo(edge, edge * torch.where(torch.arange(64) < 32, 0.8, 1.0))) < 1e-6
     assert float(halo(sky, split, split)) < 1e-6
     assert all(2 <= (dy * dy + dx * dx) ** 0.5 <= 25 for dy, dx in random_shifts(16))
+
+
+def test_scene_head_is_training_only():
+    # The scene head adds an output only when asked; the default forward (used by the
+    # Core ML export) is unchanged, and the head's weights are the only new keys.
+    torch.manual_seed(0)
+    plain = LocalGradeNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64, cond_dim=5).eval()
+    net = LocalGradeNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64, cond_dim=5, scene_head=7).eval()
+    missing, unexpected = net.load_state_dict(plain.state_dict(), strict=False)
+    assert not unexpected and missing and all(k.startswith("scene.") for k in missing)
+    img, cond = torch.rand(2, 3, 256, 256), torch.eye(5)[:2]
+    with torch.no_grad():
+        a, b = plain(img, cond), net(img, cond)
+        luts, grid, scene = net(img, cond, return_scene=True)
+    assert len(b) == 2 and torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
+    assert torch.equal(luts, b[0]) and scene.shape == (2, 7, 16, 16)
+
+
+def test_scene_targets():
+    from grademl.local_looks import SCENE_CHANNELS, scene_targets
+    maps = torch.rand(2, 6, 256, 256)
+    t = scene_targets(maps, torch.rand(2, 3, 256, 256), 16)
+    assert t.shape == (2, len(SCENE_CHANNELS), 16, 16) and t.min() >= 0 and t.max() <= 1
+    assert torch.allclose(t[:, :6], torch.nn.functional.adaptive_avg_pool2d(maps, 16))
+
+
+def test_mbv3_backbone_shapes_identity_and_init_from_conv_model():
+    # The pretrained-backbone variant keeps every head's shape, so a conv-stem
+    # model's heads load into it; untrained, it still leaves the photo unchanged.
+    torch.manual_seed(0)
+    conv = LocalGradeNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64, cond_dim=5, scene_head=7)
+    net = LocalGradeNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64, cond_dim=5, scene_head=7,
+                        backbone="mbv3l").eval()
+    missing, unexpected = net.load_state_dict(conv.state_dict(), strict=False)
+    assert all(k.startswith(("features.", "proj.", "pool_proj.", "mean", "std")) for k in missing)
+    assert unexpected and all(k.startswith(("stem.", "down.")) for k in unexpected)
+    with torch.no_grad():
+        luts, grid, scene = net(torch.rand(2, 3, 256, 256), torch.eye(5)[:2], return_scene=True)
+    assert luts.shape == (2, 3, 3, 17, 17, 17) and grid.shape == (2, 3, 8, 16, 16) and scene.shape == (2, 7, 16, 16)
+    assert torch.allclose(luts, identity_lut(17).expand_as(luts), atol=1e-6)
+
+
+def test_split_shared_and_head_match_the_full_model():
+    # The app can run shared() once per photo and head() once per style: one photo
+    # broadcast against S styles must equal S full forward passes.
+    from grademl.local import LocalGradeNet
+    torch.manual_seed(0)
+    for backbone in ("conv", "mbv3l"):
+        net = LocalGradeNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64, cond_dim=5,
+                            backbone=backbone).eval()
+        with torch.no_grad():
+            net.luts.basis.normal_(std=0.05)
+            net.grid_head[-1].weight.normal_(std=0.05)
+            img, styles = torch.rand(1, 3, 256, 256), torch.eye(5)
+            # One style at a time: batched convs sum in another order (~1e-4 apart in fp32).
+            runs = [net(img, styles[i:i + 1]) for i in range(5)]
+            full = torch.cat([r[0] for r in runs]), torch.cat([r[1] for r in runs])
+            feat, glob = net.shared(img)
+            split = net.head(feat, glob, styles)
+            flat = net.head(feat, glob, styles, flat=True)
+        assert feat.shape[0] == 1 and split[0].shape == full[0].shape and split[1].shape == full[1].shape
+        assert torch.allclose(split[0], full[0], atol=1e-5) and torch.allclose(split[1], full[1], atol=1e-5)
+        assert torch.allclose(flat[0], full[0].flatten(0, 1), atol=1e-5)

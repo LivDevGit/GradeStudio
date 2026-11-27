@@ -24,9 +24,10 @@ def main() -> None:
     ap.add_argument("--model", type=Path, default=REPO / "exports" / "match_lut.mlpackage")
     args = ap.parse_args()
     vec = np.load(args.model.with_suffix("").with_suffix(".testvec.npz"))
-    inputs = {k: Image.fromarray(vec[k]) for k in ("content", "reference") if k in vec}
-    if "style" in vec:  # GradeNet: style one-hot
-        inputs["style"] = vec["style"]
+    # Images go in as images; everything else (style one-hots, the split GradeNet-L
+    # head's feat / glob) as arrays.
+    inputs = {k: Image.fromarray(vec[k]) if k in ("content", "reference") else vec[k]
+              for k in vec.files if not k.startswith("expected_")}
     expected = {k.removeprefix("expected_"): vec[k] for k in vec.files if k.startswith("expected_")}
 
     for unit in [ct.ComputeUnit.CPU_ONLY, ct.ComputeUnit.CPU_AND_GPU, ct.ComputeUnit.ALL]:

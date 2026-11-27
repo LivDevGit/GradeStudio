@@ -44,6 +44,15 @@ from .pro_looks import DIRECTIONS, ProLook, _ab, _v, render_pro_look
 
 # Scene map channels written by scripts/label_scenes.py.
 SKY, PERSON, PLANT, WATER, BUILT, DEPTH = range(6)
+# Aerial haze (region_masks "far"), on the ground's own depth scale (sky excluded; 0 = the
+# farthest ground, 1 = the nearest): full below FAR_DEPTH[0], none above FAR_DEPTH[1]. Only
+# when the ground spans FAR_RANGE of relative depth (a real distance), with FAR_SKY share of
+# sky in the frame, and faded out as a person fills FAR_PERSON of it.
+# The ground's far end is its FAR_QUANTILES[0] depth quantile, not its minimum: depth blurred
+# from the sky into the ground right under the horizon (a few % of it) then counts as far as
+# the hills behind it, instead of being the only "far" and drawing a hazy rim.
+FAR_QUANTILES = (0.15, 0.95)
+FAR_DEPTH, FAR_RANGE, FAR_SKY, FAR_PERSON = (0.1, 0.45), (0.2, 0.4), (0.02, 0.08), (0.15, 0.35)
 
 
 @dataclass
@@ -87,14 +96,16 @@ FINISHES: dict[str, Finish] = {
     "cinestill_night": Finish(sky_pre=_sky(ev=-0.25, temp=-0.08, sat=_v(blue=0.15)),
                               sky_post=ProLook(mid_tint=_ab(-2, -8)),
                               air=(-3.0, -8.0), haze=0.3, vignette=0.35),
-    "moody_green": Finish(sky_pre=_sky(ev=-0.4, c=0.15, saturation=0.7, sat=torch.zeros(8)),
+    # The recipe is already -0.3 EV overall; the sky gets -0.25 EV more, not -0.4.
+    "moody_green": Finish(sky_pre=_sky(ev=-0.25, c=0.15, saturation=0.7, sat=torch.zeros(8)),
                           air=(-3.0, -1.0), haze=0.6, background_ev=-0.25, vignette=0.45),
     "matte_pastel": Finish(sky_pre=_sky(ev=-0.05, hl=-0.08, c=-0.05, saturation=0.85, sat=torch.zeros(8)),
                            sky_post=ProLook(high_tint=_ab(5, 1)),
                            air=(2.0, -2.0), haze=0.5, subject_ev=0.1, vignette=0.1),
     "bleach_bypass": Finish(sky_pre=_sky(ev=-0.4, c=0.25, saturation=0.8, sat=torch.zeros(8)),
                             air=(-1.0, -2.0), haze=0.3, background_ev=-0.25, vignette=0.4),
-    "vibrant_travel": Finish(sky_pre=_sky(ev=-0.35, c=0.15, sat=_v(blue=0.4, aqua=0.35)),
+    # The recipe already saturates blue and aqua; the sky pass only adds a little.
+    "vibrant_travel": Finish(sky_pre=_sky(ev=-0.35, c=0.15, sat=_v(blue=0.15, aqua=0.15)),
                              air=(-2.0, -5.0), haze=0.3, subject_strength=0.75, vignette=0.2),
     "autumn": Finish(sky_pre=_sky(ev=-0.2, temp=0.05, sat=_v(blue=0.1)),
                      sky_post=ProLook(high_tint=_ab(3, 6)), air=(3.0, 7.0), haze=0.6, vignette=0.3),
@@ -169,12 +180,29 @@ def skin_likelihood(img: torch.Tensor) -> torch.Tensor:
 def region_masks(maps: torch.Tensor, img: torch.Tensor) -> dict[str, torch.Tensor]:
     """Scene maps (B, 6, H, W) in [0, 1] at the photo's size -> soft masks
     (B, 1, H, W): sky, person, skin (person and skin colored), far (distant,
-    not sky), and whether the photo has a person at all (B,)."""
+    not sky), and whether the photo has a person at all (B,).
+
+    far is where aerial haze goes. The depth maps are relative (each photo's
+    own nearest..farthest is 1..0), so depth alone called ~40% of every photo
+    "far", the back wall of a room included. Haze now needs real distance:
+    the farthest band of the *ground* (sky excluded, so distant hills are
+    far, not middle distance; and pixels whose depth the sky blurred into
+    count as far like the hills behind them, so the horizon gets no rim),
+    a ground with real depth spread, sky in the frame (outdoors), and no
+    close-up of a person."""
     sky = smoothstep(maps[:, SKY:SKY + 1], 0.3, 0.7)
     person = smoothstep(maps[:, PERSON:PERSON + 1], 0.3, 0.7)
     sky, person = refine(torch.cat([sky, person], 1), img).split(1, 1)
     depth = maps[:, DEPTH:DEPTH + 1].clamp(0, 1)  # antialiased resizing can overshoot
-    far = ((1 - depth) ** 1.5) * (1 - sky) * (1 - person)
+    ground = depth.flatten(1).masked_fill(sky.flatten(1) > 0.5, float("nan"))
+    q = torch.nanquantile(ground, torch.tensor(FAR_QUANTILES, device=depth.device), dim=1)
+    q = q.nan_to_num(0.0).T.reshape(-1, 2, 1, 1, 1)                  # no ground at all: no spread
+    lo, spread = q[:, 0], q[:, 1] - q[:, 0]
+    t = ((depth - lo) / spread.clamp_min(1e-3)).clamp(0, 1)          # the ground's own near..far
+    outdoors = smoothstep(sky.mean((1, 2, 3), keepdim=True), FAR_SKY[0], FAR_SKY[1])
+    not_close = 1 - smoothstep(person.mean((1, 2, 3), keepdim=True), FAR_PERSON[0], FAR_PERSON[1])
+    deep = smoothstep(spread, FAR_RANGE[0], FAR_RANGE[1])
+    far = (1 - smoothstep(t, FAR_DEPTH[0], FAR_DEPTH[1])) * (1 - sky) * (1 - person) * outdoors * not_close * deep
     has_person = (person.mean((1, 2, 3)) > 0.03).float()
     skin = person * skin_likelihood(img)
     return {"sky": sky, "person": person, "skin": skin, "far": far, "has_person": has_person}
@@ -452,6 +480,17 @@ def loss_weights(maps: torch.Tensor, photo: torch.Tensor, w_person: float = 3.0,
     (they cover few pixels but are what viewers look at first)."""
     m = region_masks(maps, photo)
     return 1 + w_person * m["person"] + w_skin * m["skin"]
+
+
+SCENE_CHANNELS = ("sky", "person", "plant", "water", "built", "depth", "skin")
+
+
+def scene_targets(maps: torch.Tensor, photo: torch.Tensor, size: int) -> torch.Tensor:
+    """Targets for GradeNet-L's training-only scene head: the six scene maps
+    and the skin mask (region_masks on the clean photo), area-averaged to
+    size x size. (B, 6, H, W), (B, 3, H, W) -> (B, 7, size, size) in [0, 1]."""
+    skin = region_masks(maps, photo)["skin"]
+    return F.adaptive_avg_pool2d(torch.cat([maps.clamp(0, 1), skin], 1), size)
 
 
 def make_local_batch(photo, maps, fault, local, style, recipes, bank: FinishBank):

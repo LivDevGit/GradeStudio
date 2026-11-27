@@ -109,3 +109,21 @@ def test_pick_distinct_one_per_style_in_score_order():
     c = lambda s, v: Candidate(s, 1.0, v, {})  # noqa: E731
     ranked = [c("golden_hour", 3), c("golden_hour", 2.9), c("autumn", 2.5), c("none", 2), c("portra", 1)]
     assert [p.style for p in pick_distinct(ranked, 3)] == ["golden_hour", "autumn", "none"]
+
+
+def test_backoff_is_continuous_in_clipping():
+    # Strength falls smoothly with the extra clipping, not in one step at the threshold.
+    from grademl.grade import backed_off_looks
+    ident = identity_lut(9)
+    look = (ident * 1.5).clamp(0, 1)                     # brightens; clips the brightest pixels
+    recipes = torch.stack([ident, look])
+    strengths = []
+    for share in torch.linspace(0.0, 0.08, 17):
+        photo = torch.full((1, 3, 20, 20), 0.4)
+        n = int(round(float(share) * 400))
+        photo.view(1, 3, -1)[..., :n] = 0.8              # 0.8 * 1.5 clips; 0.4 * 1.5 does not
+        out = backed_off_looks(photo, torch.tensor([1]), recipes)
+        strengths.append(float((out[0] - ident).abs().sum() / (look - ident).abs().sum()))
+    assert strengths[0] == 1.0 and abs(strengths[-1] - 0.65) < 1e-4
+    steps = [a - b for a, b in zip(strengths, strengths[1:])]
+    assert min(steps) >= -1e-6 and max(steps) < 0.15     # monotone, no jump

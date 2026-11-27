@@ -92,3 +92,41 @@ def test_person_crop_contains_the_person():
     t, l, h, w = ds._person_box(maps, random.Random(0))
     assert t <= 100 and t + h >= 200 and l <= 250 and l + w >= 300
     assert 0.74 <= h / w <= 1.34
+
+
+def _sky_photo() -> torch.Tensor:
+    # Bright sky over darker ground, so the mask refinement snaps to the horizon as on a photo.
+    photo = torch.full((1, 3, 32, 32), 0.3)
+    photo[..., :8, :] = 0.85
+    return photo
+
+
+def test_haze_needs_real_distance():
+    # Depth is relative per photo, so "far" alone would haze the back of a room:
+    # haze needs the farthest band of a ground with real depth spread, sky in the
+    # frame and no close-up person.
+    photo = _sky_photo()
+    land = _maps(sky_rows=8)
+    land[:, 5, 8:] = torch.linspace(0.0, 1.0, 24)[:, None]                    # far at the horizon, near below
+    far = region_masks(land, photo)["far"][0, 0]
+    assert far[9:11].mean() > 0.8 and far[24:].max() < 1e-6                   # distant hills hazed, foreground not
+    flat = _maps(sky_rows=8, depth=0.5)
+    assert region_masks(flat, photo)["far"].max() < 1e-6                      # no depth spread
+    indoor = land.clone()
+    indoor[:, 0] = 0
+    assert region_masks(indoor, photo)["far"].max() < 1e-6                    # no sky: indoors
+    portrait = land.clone()
+    portrait[:, 1, 10:, 4:28] = 1.0                                           # a person fills the frame
+    assert region_masks(portrait, photo)["far"].max() < 1e-6
+
+
+def test_haze_has_no_rim_at_the_horizon():
+    # The depth map is blurred across the sky edge: ground just under the horizon reads
+    # farther than the hills behind it. It must get the same haze as the hills, not a band.
+    photo = _sky_photo()
+    land = _maps(sky_rows=8)
+    land[:, 5, :8] = 0.0
+    land[:, 5, 8:] = torch.linspace(0.2, 1.0, 24)[:, None]
+    land[:, 5, 8:10] = 0.05                                                   # sky-blurred depth at the edge
+    far = region_masks(land, photo)["far"][0, 0]
+    assert far[8:10].mean() - far[10:12].mean() < 0.1

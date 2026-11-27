@@ -1,0 +1,59 @@
+# GradeNet-L v8: a pretrained encoder. The ceiling test showed the output
+# format is not the limit (50.8 dB fitted per photo vs 27.8 predicted), and a
+# training-only scene head barely helped the 6.5M-parameter conv stem (+0.05
+# dB): the encoder's capacity is. v8 replaces the stem with MobileNetV3-Large
+# (dilated, 960 x 16x16 at 256 px), initialized from torchvision's
+# deeplabv3_mobilenet_v3_large weights (ImageNet + COCO segmentation), at half
+# the learning rate of the new layers. Every head starts from v7. Same data
+# and finishing targets as v7; 12 epochs. Cost: 0.78 vs 0.44 GMACs per run,
+# 18.2 vs 13.2 MB fp16 Core ML package, standard ops only.
+name: grade_local_v8
+seed: 3
+arch: local
+
+model:
+  k: 4
+  n_luts: 32
+  lut_size: 33
+  width: 24
+  hidden: 640
+  bins3d: 8
+  grid_bins: 8
+  scene_head: 7
+  backbone: mbv3l
+
+data:
+  images: unsplash/images_384
+  maps: unsplash/scene_192
+  val_every_nth: 50
+  val_samples: 1500
+  extra:
+    - images: openimages/images_384
+      maps: openimages/scene_192
+      keep: openimages/quality.json
+      val_every_nth: 50
+      weight: 0.4
+  p_clean: 0.15
+  p_none: 0.25
+  p_local: 0.6
+  person_boost: 2.5
+  p_person_crop: 0.5
+  batch_size: 32
+  workers: 10
+
+train:
+  epochs: 12
+  lr: 2.0e-4
+  weight_decay: 1.0e-4
+  warmup_steps: 300
+  lambda_smooth: 1.0e-4
+  lambda_mono: 1.0
+  lambda_grid: 1.0e-3
+  w_person: 3.0
+  w_skin: 2.0
+  lambda_halo: 3.0
+  lambda_scene: 0.1
+  ema: 0.999
+  backbone_lr: 0.5
+  backbone_weights: ~/.cache/torch/hub/checkpoints/deeplabv3_mobilenet_v3_large-fc3c493d.pth
+  eval_every: 2

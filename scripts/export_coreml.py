@@ -16,6 +16,13 @@ outputs `luts` (K, 3, D, D, D) and `grid` (1, K, G, 16, 16): the app applies
 the K LUTs (CIColorCube) and blends them per pixel with the bilateral grid
 (ios/LocalGrade.ci.metal, packing as grademl.local.pack_grid).
 
+GradeNet-L can also be exported in two parts (--split), so the app runs the
+style-independent part once per photo and only the small head per style:
+  grade_local_shared  content (image) -> feat (1, C, 16, 16), glob (1, D)
+  grade_local_head    feat, glob, style (1 or 15 one-hot rows) -> luts (S*K, 3, D, D, D),
+                      grid (S, K, G, 16, 16)
+Same math as the single model (grademl.local.LocalGradeNet.shared / .head).
+
 MatchNet-L (--model match_local, grademl.local.MatchLocalNet) takes
 `content` and `reference` and outputs `luts` + `grid` the same way:
 content-aware matching (sky to sky, skin to skin) rendered by the same kernel.
@@ -25,6 +32,7 @@ Usage:
   python scripts/export_coreml.py --model adaptive --ckpt runs/x/best.pt
   python scripts/export_coreml.py --model grade --ckpt runs/grade_v1/best.pt
   python scripts/export_coreml.py --model grade_local --ckpt runs/grade_local_v1/best.pt
+  python scripts/export_coreml.py --model grade_local --ckpt runs/grade_local_v8/best.pt --split
   python scripts/export_coreml.py --model match_local --ckpt runs/match_local_v1/best.pt
 """
 import argparse
@@ -82,15 +90,96 @@ def build(kind: str, ckpt: str | None) -> torch.nn.Module:
     return FlatLocal(model).eval() if kind.endswith("_local") else model
 
 
+class _Shared(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, image):
+        return self.net.shared(image)
+
+
+class _Head(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, feat, glob, style):
+        return self.net.head(feat, glob, style, flat=True)
+
+
+def _save(mlmodel, out: Path, stem: str, ckpt, description: str, vectors: dict) -> None:
+    mlmodel.short_description = description
+    if ckpt:
+        mlmodel.version = Path(ckpt).parent.name
+    path = out / f"{stem}.mlpackage"
+    mlmodel.save(str(path))
+    np.savez_compressed(out / f"{stem}.testvec.npz", **vectors)
+    ops = sorted({op.op_type for f in mlmodel._mil_program.functions.values() for op in f.operations})
+    size_mb = sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) / 1e6
+    print(f"saved {path}  ({size_mb:.1f} MB)")
+    print(f"MIL ops: {', '.join(ops)}")
+
+
+def export_split(net: LocalGradeNet, args) -> None:
+    """GradeNet-L as grade_local_shared (once per photo) + grade_local_head (per style)."""
+    precision = ct.precision.FLOAT32 if args.fp32 else ct.precision.FLOAT16
+    rng = np.random.default_rng(1)
+    image = rng.integers(0, 256, (INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
+    x = torch.from_numpy(image).permute(2, 0, 1)[None].float() / 255
+    styles = np.eye(len(STYLES), dtype=np.float32)                      # every style: the editor's batch
+    with torch.no_grad():
+        feat, glob = net.shared(x)
+        luts, grid = net.head(feat, glob, torch.from_numpy(styles), flat=True)
+        shared = torch.jit.trace(_Shared(net).eval(), (x,))
+        head = torch.jit.trace(_Head(net).eval(), (feat, glob, torch.from_numpy(styles)))
+    args.out.mkdir(parents=True, exist_ok=True)
+    k, g = grid.shape[1], grid.shape[2]
+
+    m = ct.convert(shared, convert_to="mlprogram", minimum_deployment_target=ct.target.iOS17,
+                   compute_precision=precision,
+                   inputs=[ct.ImageType(name="content", shape=(1, 3, INPUT_SIZE, INPUT_SIZE), scale=1 / 255.0,
+                                        color_layout=ct.colorlayout.RGB)],
+                   outputs=[ct.TensorType(name="feat"), ct.TensorType(name="glob")])
+    _save(m, args.out, "grade_local_shared", args.ckpt,
+          f"GradeNet-L, part 1 of 2 (once per photo): 256x256 photo -> feat {tuple(feat.shape)} and glob "
+          f"{tuple(glob.shape)} for grade_local_head.",
+          {"content": image, "expected_feat": feat.numpy(), "expected_glob": glob.numpy()})
+
+    # The style batch is 1 (one look) or every style at once (the editor); enumerated
+    # shapes keep the model eligible for the Neural Engine.
+    style_shape = ct.EnumeratedShapes(shapes=[(1, len(STYLES)), (len(STYLES), len(STYLES))])
+    m = ct.convert(head, convert_to="mlprogram", minimum_deployment_target=ct.target.iOS17,
+                   compute_precision=precision,
+                   inputs=[ct.TensorType(name="feat", shape=tuple(feat.shape)),
+                           ct.TensorType(name="glob", shape=tuple(glob.shape)),
+                           ct.TensorType(name="style", shape=style_shape)],
+                   outputs=[ct.TensorType(name="luts"), ct.TensorType(name="grid")])
+    _save(m, args.out, "grade_local_head", args.ckpt,
+          f"GradeNet-L, part 2 of 2 (per style): feat + glob from grade_local_shared and S style one-hots "
+          f"(S = 1 or {len(STYLES)}; order {', '.join(STYLES)}) -> luts (S*{k}, 3, D, D, D), layout "
+          f"lut[c,b,g,r], rows s*{k}..s*{k}+{k - 1} for style row s, and grid (S, {k}, {g}, 16, 16); "
+          "render as the single grade_local_lut model.",
+          {"feat": feat.numpy(), "glob": glob.numpy(), "style": styles,
+           "expected_luts": luts.numpy(), "expected_grid": grid.numpy()})
+    (args.out / "grade_local_lut.styles.json").write_text(json.dumps(list(STYLES)))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=["adaptive", "match", "grade", "grade_local", "match_local"], default="match")
     ap.add_argument("--ckpt")
     ap.add_argument("--out", type=Path, default=REPO / "exports")
     ap.add_argument("--fp32", action="store_true", help="keep float32 compute (default float16)")
+    ap.add_argument("--split", action="store_true", help="grade_local only: export the per-photo shared "
+                    "part and the per-style head as two models")
     args = ap.parse_args()
 
     model = build(args.model, args.ckpt)
+    if args.split:
+        if args.model != "grade_local":
+            raise SystemExit("--split is for --model grade_local")
+        return export_split(model.net, args)
     names = ["content", "reference"] if args.model in ("match", "match_local") else ["content"]
 
     # uint8 test images, exactly what the app feeds through the ImageType.
@@ -157,6 +246,11 @@ def main() -> None:
             "lut_look: the reference's grade only; lut_match: also matches its colors. "
             "Blend lut_look -> lut_match for a 'match strength' slider."
         )
+
+    # The training run, so the app can log which weights it shipped:
+    # model.modelDescription.metadata[.versionString]
+    if args.ckpt:
+        mlmodel.version = Path(args.ckpt).parent.name
 
     args.out.mkdir(parents=True, exist_ok=True)
     stem = f"{args.model}_lut"

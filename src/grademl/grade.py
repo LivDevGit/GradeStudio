@@ -124,16 +124,20 @@ def clipped(x: torch.Tensor) -> torch.Tensor:
 
 
 def backed_off_looks(photo: torch.Tensor, style: torch.Tensor, recipes: torch.Tensor,
-                     max_extra_clip: float = 0.03, backoff: float = 0.65) -> torch.Tensor:
-    """(B, 3, D, D, D) look LUT per photo: the recipe, or the recipe at
-    `backoff` strength where the full direction clips more than
-    max_extra_clip of this photo (the net learns to hold back on photos that
-    cannot take the full look)."""
+                     max_extra_clip: float = 0.03, backoff: float = 0.65, ramp: float = 0.015) -> torch.Tensor:
+    """(B, 3, D, D, D) look LUT per photo: the recipe, held back on photos
+    that cannot take the full look (the net learns to hold back too). The
+    strength falls smoothly from 1 to `backoff` as the extra clipping the
+    full look causes goes from max_extra_clip - ramp to max_extra_clip +
+    ramp. (A hard switch at max_extra_clip made nearly identical photos get
+    targets at 100% and 65% strength.)"""
     look = recipes[style]
-    soft = (clipped(apply_lut(photo, look)) - clipped(photo)) > max_extra_clip
-    if soft.any():
+    extra = clipped(apply_lut(photo, look)) - clipped(photo)
+    t = ((extra - (max_extra_clip - ramp)) / (2 * ramp)).clamp(0, 1)
+    strength = 1 - (1 - backoff) * t * t * (3 - 2 * t)
+    if (strength < 1).any():
         ident = identity_lut(recipes.shape[-1], device=photo.device)
-        look = torch.where(soft[:, None, None, None, None], ident + backoff * (look - ident), look)
+        look = ident + strength.view(-1, 1, 1, 1, 1) * (look - ident)
     return look
 
 

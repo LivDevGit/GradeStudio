@@ -144,26 +144,57 @@ class LocalGradeNet(nn.Module):
     The last grid layer starts at zero, so an untrained net blends the K
     LUTs uniformly, and the zero LUT bases make every LUT the identity: the
     untrained net leaves the photo unchanged.
+
+    scene_head > 0 adds a training-only head on the 16x16 local features
+    that predicts that many scene maps (sky, people, plants, water,
+    buildings, depth, skin; grademl.local_looks.scene_targets). It teaches
+    the encoder where those regions are, which the grading targets depend
+    on; forward() never runs it unless asked, so exports are unchanged.
+
+    backbone "mbv3l" replaces the small conv stem with MobileNetV3-Large
+    (torchvision, dilated: output stride 16, so 960 channels at 16x16 for a
+    256 px photo), initialized from the ImageNet + COCO-segmentation weights
+    of torchvision's deeplabv3_mobilenet_v3_large (backbone_weights). A 1x1
+    projection maps it to the same 16x16 x 8*width features as the conv stem
+    and a linear layer its pooled output to the same global vector, so every
+    head keeps its shape and can start from a conv-stem model's weights.
     """
 
     def __init__(self, k: int = 4, n_luts: int = 24, lut_size: int = DEFAULT_SIZE, width: int = 24,
                  hidden: int = 512, bins3d: int = 8, grid_bins: int = 8, cond_dim: int = 0,
-                 cond_embed: int = 32):
+                 cond_embed: int = 32, scene_head: int = 0, backbone: str = "conv",
+                 backbone_weights: str | None = None):
         super().__init__()
         w = width
         self.k, self.n, self.grid_bins = k, n_luts, grid_bins
-        self.stem = nn.Sequential(
-            nn.Conv2d(3, w, 3, stride=2, padding=1), nn.LeakyReLU(0.2),  # 128
-            *_conv(w, 2 * w, 2),                                         # 64
-            *_conv(2 * w, 4 * w, 2),                                     # 32
-            *_conv(4 * w, 8 * w, 2),                                     # 16
-        )
         c16 = 8 * w
+        self.backbone = backbone
+        if backbone == "conv":
+            self.stem = nn.Sequential(
+                nn.Conv2d(3, w, 3, stride=2, padding=1), nn.LeakyReLU(0.2),  # 128
+                *_conv(w, 2 * w, 2),                                         # 64
+                *_conv(2 * w, 4 * w, 2),                                     # 32
+                *_conv(4 * w, 8 * w, 2),                                     # 16
+            )
+            self.down = nn.Sequential(*_conv(c16, c16, 2), *_conv(c16, c16, 2))  # 8, 4
+        elif backbone == "mbv3l":
+            from torchvision.models import mobilenet_v3_large
+
+            self.features = mobilenet_v3_large(dilated=True).features   # (B, 960, H/16, W/16)
+            if backbone_weights:
+                sd = torch.load(backbone_weights, map_location="cpu")
+                self.features.load_state_dict({k[9:]: v for k, v in sd.items() if k.startswith("backbone.")})
+            self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+            self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+            self.proj = nn.Sequential(nn.Conv2d(960, c16, 1), nn.InstanceNorm2d(c16, affine=True), nn.LeakyReLU(0.2))
+            self.pool_proj = nn.Linear(960, c16)
+        else:
+            raise ValueError(f"unknown backbone {backbone!r}")
         self.local = nn.Sequential(*_conv(c16, c16), *_conv(c16, c16))
-        self.down = nn.Sequential(*_conv(c16, c16, 2), *_conv(c16, c16, 2))  # 8, 4
         self.stats = ColorStats(bins3d=bins3d)
         self.cond = nn.Linear(cond_dim, cond_embed, bias=False) if cond_dim else None
-        d = c16 + self.stats.out_dim + (cond_embed if cond_dim else 0)
+        self.glob_dim = c16 + self.stats.out_dim                         # head(): where the mlp input splits
+        d = self.glob_dim + (cond_embed if cond_dim else 0)
         self.mlp = nn.Sequential(
             nn.Linear(d, hidden), nn.LeakyReLU(0.2),
             nn.Linear(hidden, hidden), nn.LeakyReLU(0.2), nn.Dropout(0.1),
@@ -178,24 +209,60 @@ class LocalGradeNet(nn.Module):
         nn.init.zeros_(self.grid_head[-1].weight)
         nn.init.zeros_(self.grid_head[-1].bias)
         self.luts = LUTBank(n_luts, lut_size)
+        self.scene = nn.Sequential(
+            nn.Conv2d(c16, c16 // 2, 3, padding=1), nn.LeakyReLU(0.2),
+            nn.Conv2d(c16 // 2, scene_head, 1),
+        ) if scene_head else None
 
-    def forward(self, image: torch.Tensor, cond: torch.Tensor | None = None, flat: bool = False):
+    def encode(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(B, 3, 256, 256) -> 16x16 local features (B, 8*width, 16, 16) and the pooled global part (B, 8*width)."""
+        if self.backbone == "conv":
+            f16 = self.stem(image)
+            return f16, self.down(f16).mean(dim=(2, 3))
+        f = self.features((image - self.mean) / self.std)
+        return self.proj(f), self.pool_proj(f.mean(dim=(2, 3)))
+
+    def forward(self, image: torch.Tensor, cond: torch.Tensor | None = None, flat: bool = False,
+                return_scene: bool = False):
         """image (B, 3, 256, 256); cond (B, cond_dim) or None.
         Returns (luts (B, K, 3, D, D, D), grid (B, K, G, 16, 16)).
-        flat: luts as (B*K, 3, D, D, D) instead (Core ML export: rank <= 5)."""
-        b = image.shape[0]
-        f16 = self.stem(image)
-        g = [self.down(f16).mean(dim=(2, 3)), self.stats(image)]
-        if self.cond is not None:
-            g.append(self.cond(cond))
-        h = self.mlp(torch.cat(g, 1))
-        luts = self.luts(self.lut_head(h).reshape(-1, self.n))          # (B*K, 3, D, D, D)
-        if not flat:
-            luts = luts.reshape(b, self.k, *luts.shape[1:])
-        loc = self.local(f16) + self.fuse(h)[:, :, None, None]
-        grid = self.grid_head(F.leaky_relu(loc, 0.2))                    # (B, K*G, 16, 16)
-        grid = grid.reshape(b, self.k, self.grid_bins, *grid.shape[-2:])
+        flat: luts as (B*K, 3, D, D, D) instead (Core ML export: rank <= 5).
+        return_scene: also return the scene head's logits (B, scene_head, 16, 16)."""
+        feat, glob = self.shared(image)
+        luts, grid = self.head(feat, glob, cond, flat)
+        if return_scene:
+            return luts, grid, self.scene(feat)
         return luts, grid
+
+    # The forward pass in two parts, so an app can run the style-independent
+    # part once per photo and only the small head once per style (the editor
+    # grades every photo in all 15 styles).
+
+    def shared(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Style-independent part: (B, 3, 256, 256) -> local features (B, 8*width, 16, 16)
+        and the global vector (B, 8*width + color stats)."""
+        f16, pooled = self.encode(image)
+        return self.local(f16), torch.cat([pooled, self.stats(image)], 1)
+
+    def head(self, feat: torch.Tensor, glob: torch.Tensor, cond: torch.Tensor | None = None,
+             flat: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-style part. feat (B or 1, C, 16, 16) and glob (B or 1, D) from shared();
+        cond (S, cond_dim). With one photo (B = 1) and S styles, it broadcasts to S
+        outputs: luts (S, K, 3, D, D, D) (flat: (S*K, ...)) and grid (S, K, G, 16, 16)."""
+        first = self.mlp[0]                       # Linear over [glob, cond embedding], split so
+        dg = self.glob_dim                        # one photo broadcasts against S styles
+        h = F.linear(glob, first.weight[:, :dg], first.bias)
+        if self.cond is not None:
+            h = h + F.linear(self.cond(cond), first.weight[:, dg:])
+        h = self.mlp[1:](h)                                              # (S, hidden)
+        luts = self.luts(self.lut_head(h).reshape(-1, self.n))          # (S*K, 3, D, D, D)
+        if not flat:
+            luts = luts.reshape(-1, self.k, *luts.shape[1:])
+        loc = feat + self.fuse(h)[:, :, None, None]                      # (S, C, 16, 16)
+        grid = self.grid_head(F.leaky_relu(loc, 0.2))                    # (S, K*G, 16, 16)
+        # unflatten, not reshape(-1, K, G, *grid.shape[-2:]): no shape reads, so Core ML
+        # converts it with a flexible style batch.
+        return luts, grid.unflatten(1, (self.k, self.grid_bins))
 
 
 # ---------------------------------------------------------------- app packing

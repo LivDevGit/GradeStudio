@@ -12,7 +12,7 @@ iOS port matches the golden outputs in `golden/`.
 ## Kit contents
 
 ```
-models/grade_local_lut.mlpackage      GradeNet-L v5 (the AI editor, no halos), 13 MB fp16
+models/grade_local_lut.mlpackage      GradeNet-L v8 (the AI editor, pretrained encoder), 18 MB fp16
 models/grade_local_lut.styles.json    style one-hot order: "none", then 14 looks
 models/match_local_lut.mlpackage      MatchNet-L v2 (content-aware match, residual), 15 MB
 models/match_lut.mlpackage            match model v6 (look / match heads; existing feature)
@@ -52,6 +52,27 @@ ios_integration.md                    older integration notes (v1 models, subjec
    where `none` is the same pipeline with style `"none"` (correction only).
    Run the model once per style needed; sliders only re-blend images.
 6. **Film grain** (optional, existing): after the grade (`python_reference/grain.py`).
+
+### Optional: GradeNet-L as two models (shared + head)
+
+Everything up to the style is the same for every style, so the model can be
+exported in two parts (`export_coreml.py --model grade_local --split`), with
+exactly the same outputs (`LocalGradeNet.shared` / `.head` in
+`python_reference/local.py`):
+
+| model | when | inputs | outputs |
+|---|---|---|---|
+| `grade_local_shared` | once per photo | `content` (256x256 image) | `feat` `(1, C, 16, 16)`, `glob` `(1, D)` |
+| `grade_local_head` | per style | `feat`, `glob`, `style` `(1, 15)` or `(15, 15)` | `luts` `(S*4, 3, 33, 33, 33)`, `grid` `(S, 4, 8, 16, 16)` |
+
+- With `style` = all 15 one-hot rows (S = 15), LUTs `4s .. 4s+3` and `grid[s]`
+  belong to style row `s`. Render each exactly as the single model's output.
+- Keep `feat` / `glob` for the photo being edited: switching styles or
+  intensity then only runs the head (0.10 GMACs instead of a full run).
+- The editor's 15-look pass becomes 1 shared + 1 batched head run. The critic
+  still needs a full (shared + head) run per candidate, since each candidate is
+  a different image.
+- Parity: `check_coreml_parity.py` works on both (`*.testvec.npz` next to each).
 
 ## The editor's top 3 (port of `python_reference/editor.py`)
 
