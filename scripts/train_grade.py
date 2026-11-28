@@ -25,7 +25,7 @@ from torchvision.utils import make_grid
 
 from grademl.data import data_root
 from grademl.grade import STYLES, GradePairs, make_grade_batch, recipe_luts, style_onehot
-from grademl.local import LocalGradeNet, apply_local, grid_tv, halo, random_shifts
+from grademl.local import BACKBONE_NEW, BACKBONE_OLD, LocalGradeNet, apply_local, grid_tv, halo, random_shifts
 from grademl.local_looks import FinishBank, LocalGradePairs, loss_weights, make_local_batch, scene_targets
 from grademl.lut import apply_lut, lut_monotonicity, lut_smoothness
 from grademl.metrics import delta_e76, psnr
@@ -204,9 +204,8 @@ def main() -> None:
         missing, unexpected = model.load_state_dict(torch.load(args.init, map_location="cpu")["model"], strict=False)
         # Allowed differences: a new training-only scene head, and a new pretrained backbone
         # (its own weights are already loaded; the init model's conv stem is dropped).
-        new = ("scene.", "features.", "proj.", "pool_proj.", "mean", "std")
-        if (any(not k.startswith(new) for k in missing)
-                or any(not k.startswith(("stem.", "down.")) for k in unexpected)):
+        if (any(not k.startswith(("scene.", *BACKBONE_NEW)) for k in missing)
+                or any(not k.startswith(BACKBONE_OLD) for k in unexpected)):
             raise RuntimeError(f"--init mismatch: missing {missing}, unexpected {unexpected}")
         print(f"initialized from {args.init}" + (f" ({len(missing)} new, {len(unexpected)} dropped tensors)"
                                                  if missing or unexpected else ""), flush=True)

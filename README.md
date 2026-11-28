@@ -22,7 +22,7 @@ All numbers are on held-out photos the models never trained on. PSNR (dB) is mea
 | GradeNet-L v4: local grading | 27.53 | 26.96 | 26.75 | 6.1° |
 | **GradeNet-L v8: + pretrained encoder** | **28.59** | **27.87** | **27.63** | **5.5°** |
 
-The skin columns use 431 Open Images people photos. Every model is scored on the current finishing targets (v8's), so the numbers differ slightly from earlier READMEs. The editor ranking fix cut B&W/bleach-bypass picks from 23% to a few percent, and all 15 looks can win. Reference matching: MatchNet-L reaches 34.7 dB against its teacher, vs 33.3 dB for a global color transfer. Details and caveats are below.
+The skin columns use 431 Open Images people photos. Every model is scored on the current finishing targets (v8's), so the numbers differ slightly from earlier READMEs. The editor ranking fix cut B&W/bleach-bypass picks from 23% to a few percent, and all 15 looks can win. Reference matching: MatchNet-L v3 reaches 35.6 dB against its teacher, vs 33.3 dB for a global color transfer. Details and caveats are below.
 
 ![One LUT vs local grading, same look](docs/images/local.jpg)
 <sub>The same look applied by one LUT per photo (middle) and by GradeNet-L (right). The local model handles the sky separately (first row) and keeps skin closer to natural.</sub>
@@ -98,7 +98,7 @@ The critic and boldness terms are **calibrated per look** against their average 
 
 **MatchNet-L** (`grademl.local.MatchLocalNet`) distills this into a phone-sized network:
 
-- Both images go through a shared conv stem. Each photo cell **cross-attends** to the reference cells (features + cell colors), and the result drives the same LUTs-plus-grid output as GradeNet-L.
+- Both images go through the same pretrained MobileNetV3-Large encoder as GradeNet-L v8 (a conv stem trained from scratch up to v2). Each photo cell **cross-attends** to the reference cells (features + cell colors), and the result drives the same LUTs-plus-grid output as GradeNet-L.
 - It is **residual on the global color transfer** (`grademl.transfer.transfer_lut`, a short analytic
   algorithm the app computes before running the network), so it only has to learn the region-by-region part.
 - Training uses 49k pairs: mostly content neighbours by DINOv2 similarity, with the reference pushed through a random pro look. The teacher outputs are precomputed (`scripts/make_match_pairs.py`).
@@ -160,9 +160,10 @@ Most of the gain is the stronger backbone. FiveK's expert edits are mostly globa
 | no-op | 17.96 |
 | global color transfer | 33.28 |
 | MatchNet-L, non-residual | 31.66 |
-| **MatchNet-L, residual on the global transfer** | **34.71** |
+| MatchNet-L v2, residual on the global transfer | 34.71 |
+| **MatchNet-L v3, + pretrained encoder** | **35.55** |
 
-Visually, MatchNet-L stays close to the global transfer. It learns part of the teacher's per-region changes, which are subtle themselves. The DINOv2 matcher is the stronger tool; MatchNet-L is its first on-device approximation.
+The pretrained encoder raised MatchNet-L's gain over the global transfer from +1.4 to +2.3 dB. On the four pairs in the figure, v3 reproduces 51% of the teacher's change beyond the global transfer (v2: 41%). It is closer to the teacher on three of them (the lake +2.8 dB) and 1.3 dB further on the fourth. The DINOv2 matcher is still the stronger tool. MatchNet-L carries part of its per-region changes, which are subtle themselves, onto the phone.
 
 ### Editor ranking (250 held-out photos)
 
@@ -278,6 +279,7 @@ python scripts/editor_report.py --calibrate --offset 250 --n 250
 python scripts/make_match_pairs.py unsplash/images_384 unsplash/match_teacher
 python scripts/train_match_local.py --config configs/match_local_v1.yaml
 python scripts/train_match_local.py --config configs/match_local_v2.yaml --init runs/match_local_v1/best.pt
+python scripts/train_match_local.py --config configs/match_local_v3.yaml --init runs/match_local_v2/best.pt
 
 # evaluate, export, try it
 python scripts/eval_local.py --local runs/grade_local_v8/best.pt

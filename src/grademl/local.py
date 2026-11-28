@@ -132,7 +132,55 @@ def _conv(cin: int, cout: int, stride: int = 1) -> list[nn.Module]:
             nn.LeakyReLU(0.2)]
 
 
-class LocalGradeNet(nn.Module):
+BACKBONE_NEW = ("features.", "proj.", "pool_proj.", "mean", "std")   # keys a pretrained backbone adds
+BACKBONE_OLD = ("stem.", "down.")                                       # keys the conv stem had
+
+
+class _Encoder:
+    """The photo encoder shared by GradeNet-L and MatchNet-L: 256 px -> 16x16
+    local features (B, c16, 16, 16) and a pooled global vector (B, c16).
+
+    "conv": a small conv stem trained from scratch (instance norm).
+    "mbv3l": MobileNetV3-Large, dilated (output stride 16: 960 x 16x16 at
+    256 px), initialized from the backbone of torchvision's
+    deeplabv3_mobilenet_v3_large weights (ImageNet + COCO segmentation;
+    weights = that checkpoint's path), projected to c16 channels."""
+
+    def _init_encoder(self, backbone: str, w: int, weights: str | None) -> None:
+        c16 = 8 * w
+        self.backbone = backbone
+        if backbone == "conv":
+            self.stem = nn.Sequential(
+                nn.Conv2d(3, w, 3, stride=2, padding=1), nn.LeakyReLU(0.2),  # 128
+                *_conv(w, 2 * w, 2),                                         # 64
+                *_conv(2 * w, 4 * w, 2),                                     # 32
+                *_conv(4 * w, 8 * w, 2),                                     # 16
+            )
+            self.down = nn.Sequential(*_conv(c16, c16, 2), *_conv(c16, c16, 2))  # 8, 4
+        elif backbone == "mbv3l":
+            from torchvision.models import mobilenet_v3_large
+
+            self.features = mobilenet_v3_large(dilated=True).features   # (B, 960, H/16, W/16)
+            if weights:
+                sd = torch.load(weights, map_location="cpu")
+                self.features.load_state_dict({k[9:]: v for k, v in sd.items() if k.startswith("backbone.")})
+            self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+            self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+            self.proj = nn.Sequential(nn.Conv2d(960, c16, 1), nn.InstanceNorm2d(c16, affine=True), nn.LeakyReLU(0.2))
+            self.pool_proj = nn.Linear(960, c16)
+        else:
+            raise ValueError(f"unknown backbone {backbone!r}")
+
+    def encode(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """(B, 3, 256, 256) -> 16x16 local features (B, 8*width, 16, 16) and the pooled global part (B, 8*width)."""
+        if self.backbone == "conv":
+            f16 = self.stem(image)
+            return f16, self.down(f16).mean(dim=(2, 3))
+        f = self.features((image - self.mean) / self.std)
+        return self.proj(f), self.pool_proj(f.mean(dim=(2, 3)))
+
+
+class LocalGradeNet(_Encoder, nn.Module):
     """Photo (+ optional condition) -> K LUTs + bilateral weight grid.
 
     256x256 input. Backbone: strided convs to a 16x16 local feature map and
@@ -168,28 +216,7 @@ class LocalGradeNet(nn.Module):
         w = width
         self.k, self.n, self.grid_bins = k, n_luts, grid_bins
         c16 = 8 * w
-        self.backbone = backbone
-        if backbone == "conv":
-            self.stem = nn.Sequential(
-                nn.Conv2d(3, w, 3, stride=2, padding=1), nn.LeakyReLU(0.2),  # 128
-                *_conv(w, 2 * w, 2),                                         # 64
-                *_conv(2 * w, 4 * w, 2),                                     # 32
-                *_conv(4 * w, 8 * w, 2),                                     # 16
-            )
-            self.down = nn.Sequential(*_conv(c16, c16, 2), *_conv(c16, c16, 2))  # 8, 4
-        elif backbone == "mbv3l":
-            from torchvision.models import mobilenet_v3_large
-
-            self.features = mobilenet_v3_large(dilated=True).features   # (B, 960, H/16, W/16)
-            if backbone_weights:
-                sd = torch.load(backbone_weights, map_location="cpu")
-                self.features.load_state_dict({k[9:]: v for k, v in sd.items() if k.startswith("backbone.")})
-            self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
-            self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
-            self.proj = nn.Sequential(nn.Conv2d(960, c16, 1), nn.InstanceNorm2d(c16, affine=True), nn.LeakyReLU(0.2))
-            self.pool_proj = nn.Linear(960, c16)
-        else:
-            raise ValueError(f"unknown backbone {backbone!r}")
+        self._init_encoder(backbone, w, backbone_weights)
         self.local = nn.Sequential(*_conv(c16, c16), *_conv(c16, c16))
         self.stats = ColorStats(bins3d=bins3d)
         self.cond = nn.Linear(cond_dim, cond_embed, bias=False) if cond_dim else None
@@ -213,14 +240,6 @@ class LocalGradeNet(nn.Module):
             nn.Conv2d(c16, c16 // 2, 3, padding=1), nn.LeakyReLU(0.2),
             nn.Conv2d(c16 // 2, scene_head, 1),
         ) if scene_head else None
-
-    def encode(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """(B, 3, 256, 256) -> 16x16 local features (B, 8*width, 16, 16) and the pooled global part (B, 8*width)."""
-        if self.backbone == "conv":
-            f16 = self.stem(image)
-            return f16, self.down(f16).mean(dim=(2, 3))
-        f = self.features((image - self.mean) / self.std)
-        return self.proj(f), self.pool_proj(f.mean(dim=(2, 3)))
 
     def forward(self, image: torch.Tensor, cond: torch.Tensor | None = None, flat: bool = False,
                 return_scene: bool = False):
@@ -312,7 +331,7 @@ def slice_packed(packed: torch.Tensor, img: torch.Tensor, g: int) -> torch.Tenso
 # ---------------------------------------------------------------- reference matching
 
 
-class MatchLocalNet(nn.Module):
+class MatchLocalNet(_Encoder, nn.Module):
     """(photo, reference) -> K LUTs + bilateral grid: content-aware matching
     on device, distilled from grademl.semantic_match (DINOv2 + per-region
     transfer) into one small network.
@@ -326,20 +345,20 @@ class MatchLocalNet(nn.Module):
     which LUT) and, pooled together with both images' color statistics, the
     LUT weights (what the K LUTs do). Plain matmul / softmax: converts to
     Core ML like the rest.
+
+    backbone: the photo encoder, "conv" or the pretrained "mbv3l" (see
+    _Encoder), run on both images.
     """
 
     def __init__(self, k: int = 4, n_luts: int = 32, lut_size: int = DEFAULT_SIZE, width: int = 24,
-                 hidden: int = 640, bins3d: int = 8, grid_bins: int = 8, attn_dim: int = 96):
+                 hidden: int = 640, bins3d: int = 8, grid_bins: int = 8, attn_dim: int = 96,
+                 backbone: str = "conv", backbone_weights: str | None = None):
         super().__init__()
         w = width
         self.k, self.n, self.grid_bins = k, n_luts, grid_bins
-        self.stem = nn.Sequential(
-            nn.Conv2d(3, w, 3, stride=2, padding=1), nn.LeakyReLU(0.2),
-            *_conv(w, 2 * w, 2), *_conv(2 * w, 4 * w, 2), *_conv(4 * w, 8 * w, 2),
-        )
         c16 = 8 * w
+        self._init_encoder(backbone, w, backbone_weights)
         self.local = nn.Sequential(*_conv(c16, c16), *_conv(c16, c16))
-        self.down = nn.Sequential(*_conv(c16, c16, 2), *_conv(c16, c16, 2))
         self.stats = ColorStats(bins3d=bins3d)
         # Cell colors: mean and std of RGB in each 16x16 cell (instance norm in
         # the stem removes exactly this information).
@@ -372,7 +391,7 @@ class MatchLocalNet(nn.Module):
 
     def forward(self, photo: torch.Tensor, reference: torch.Tensor, flat: bool = False):
         b = photo.shape[0]
-        fp, fr = self.stem(photo), self.stem(reference)                  # (B, C, 16, 16)
+        (fp, gp), (fr, gr) = self.encode(photo), self.encode(reference)  # (B, C, 16, 16), (B, C)
         cp, cr = self.cell_colors(photo), self.cell_colors(reference)
         xp, xr = torch.cat([fp, cp], 1), torch.cat([fr, cr], 1)
         q = self.q(xp).flatten(2).transpose(1, 2)                        # (B, 256, a)
@@ -381,8 +400,7 @@ class MatchLocalNet(nn.Module):
         attn = (q @ kk * self.scale).softmax(-1)
         ctx = (attn @ v).transpose(1, 2).reshape(b, -1, *fp.shape[-2:])  # (B, C, 16, 16)
 
-        g = torch.cat([self.down(fp).mean(dim=(2, 3)), self.stats(photo),
-                       self.down(fr).mean(dim=(2, 3)), self.stats(reference), ctx.mean(dim=(2, 3))], 1)
+        g = torch.cat([gp, self.stats(photo), gr, self.stats(reference), ctx.mean(dim=(2, 3))], 1)
         h = self.mlp(g)
         luts = self.luts(self.lut_head(h).reshape(-1, self.n))
         if not flat:

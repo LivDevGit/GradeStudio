@@ -71,7 +71,8 @@ def main() -> None:
 
     # Models + test vectors (exports/ is produced by scripts/export_coreml.py and export_presets.py).
     ex = REPO / "exports"
-    for name in ("grade_local_lut", "match_local_lut", "match_lut"):
+    # grade_local_shared + grade_local_head: GradeNet-L in two parts (export_coreml.py --split).
+    for name in ("grade_local_lut", "grade_local_shared", "grade_local_head", "match_local_lut", "match_lut"):
         shutil.copytree(ex / f"{name}.mlpackage", out / "models" / f"{name}.mlpackage")
         shutil.copy(ex / f"{name}.testvec.npz", out / "models")
     shutil.copy(ex / "grade_local_lut.styles.json", out / "models")
@@ -86,7 +87,7 @@ def main() -> None:
     shutil.copy(REPO / "scripts/check_coreml_parity.py", out)
 
     gl = load("runs/grade_local_v8/best.pt", LocalGradeNet, dev, cond_dim=len(STYLES))
-    ml = load("runs/match_local_v2/best.pt", MatchLocalNet, dev)
+    ml = load("runs/match_local_v3/best.pt", MatchLocalNet, dev)
     summary = {"grade": {}, "match": {}}
 
     for pid in GRADE:

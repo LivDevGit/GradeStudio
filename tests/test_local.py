@@ -147,3 +147,17 @@ def test_split_shared_and_head_match_the_full_model():
         assert feat.shape[0] == 1 and split[0].shape == full[0].shape and split[1].shape == full[1].shape
         assert torch.allclose(split[0], full[0], atol=1e-5) and torch.allclose(split[1], full[1], atol=1e-5)
         assert torch.allclose(flat[0], full[0].flatten(0, 1), atol=1e-5)
+
+
+def test_match_net_mbv3_backbone_loads_conv_heads():
+    # MatchNet-L with the pretrained encoder keeps every head's shape: a conv-stem
+    # MatchNet-L's attention, MLP and heads load into it.
+    from grademl.local import BACKBONE_NEW, BACKBONE_OLD, MatchLocalNet
+    conv = MatchLocalNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64)
+    net = MatchLocalNet(k=3, n_luts=8, lut_size=17, width=8, hidden=64, backbone="mbv3l").eval()
+    missing, unexpected = net.load_state_dict(conv.state_dict(), strict=False)
+    assert missing and all(k.startswith(BACKBONE_NEW) for k in missing)
+    assert unexpected and all(k.startswith(BACKBONE_OLD) for k in unexpected)
+    with torch.no_grad():
+        luts, grid = net(torch.rand(2, 3, 256, 256), torch.rand(2, 3, 256, 256))
+    assert luts.shape == (2, 3, 3, 17, 17, 17) and grid.shape == (2, 3, 8, 16, 16)

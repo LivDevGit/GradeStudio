@@ -13,8 +13,10 @@ iOS port matches the golden outputs in `golden/`.
 
 ```
 models/grade_local_lut.mlpackage      GradeNet-L v8 (the AI editor, pretrained encoder), 18 MB fp16
+models/grade_local_shared.mlpackage   the same model in two parts (optional, see below): per photo, 8 MB
+models/grade_local_head.mlpackage     ... and per style (1 or 15 at once), 10 MB
 models/grade_local_lut.styles.json    style one-hot order: "none", then 14 looks
-models/match_local_lut.mlpackage      MatchNet-L v2 (content-aware match, residual), 15 MB
+models/match_local_lut.mlpackage      MatchNet-L v3 (content-aware match, residual, pretrained encoder), 20 MB
 models/match_lut.mlpackage            match model v6 (look / match heads; existing feature)
 models/*.testvec.npz                  Core ML parity vectors (inputs + PyTorch outputs)
 presets/                              fixed-preset LUT bank (existing feature, fallback)
@@ -133,6 +135,11 @@ palette-based transfer). So:
 - Models are trained on: Unsplash Lite (dataset terms: check the
   commercial-use question, section 2.A) and Open Images people photos
   (CC BY 2.0). Do not ship any training data; only the models.
+- GradeNet-L v8 and MatchNet-L v3 start from torchvision's pretrained
+  MobileNetV3-Large weights (DeepLabV3 backbone, trained on ImageNet and a
+  COCO subset). Confirm those datasets' terms allow commercial use before
+  shipping; the earlier conv-stem models (GradeNet-L v5, MatchNet-L v2) do
+  not depend on them.
 - Source repo (code, training, results): https://github.com/LivDevGit/GradeStudio
 
 ## Prompt for Claude Code (in the app project)

@@ -31,7 +31,7 @@ from torchvision.io import read_image
 from torchvision.utils import make_grid
 
 from grademl.data import data_root, load_rgb, resize
-from grademl.local import MatchLocalNet, apply_local, grid_tv
+from grademl.local import BACKBONE_NEW, BACKBONE_OLD, MatchLocalNet, apply_local, grid_tv
 from grademl.lut import apply_lut, lut_monotonicity, lut_smoothness
 from grademl.metrics import psnr
 from grademl.pro_looks import random_pro_look
@@ -123,14 +123,26 @@ def main() -> None:
                               num_workers=dc["workers"], pin_memory=True, persistent_workers=True,
                               worker_init_fn=worker_init, prefetch_factor=4)
     val_loader = DataLoader(val_set, batch_size=50, num_workers=8)
-    model = MatchLocalNet(**cfg["model"]).to(device)
+    # Pretrained backbone weights are only read here; the checkpoint holds them afterwards.
+    bw = tc.get("backbone_weights")
+    model = MatchLocalNet(**cfg["model"], backbone_weights=str(Path(bw).expanduser()) if bw else None).to(device)
     residual = cfg.get("residual", False)
     if args.init:
-        model.load_state_dict(torch.load(args.init, map_location="cpu")["model"])
-        print(f"initialized from {args.init}", flush=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=tc["lr"], weight_decay=tc["weight_decay"])
+        missing, unexpected = model.load_state_dict(torch.load(args.init, map_location="cpu")["model"], strict=False)
+        # Only a switch to a pretrained backbone may change keys (its weights are already loaded).
+        if any(not k.startswith(BACKBONE_NEW) for k in missing) or any(not k.startswith(BACKBONE_OLD) for k in unexpected):
+            raise RuntimeError(f"--init mismatch: missing {missing}, unexpected {unexpected}")
+        print(f"initialized from {args.init}" + (f" ({len(missing)} new, {len(unexpected)} dropped tensors)"
+                                                 if missing or unexpected else ""), flush=True)
+    # A pretrained backbone trains at backbone_lr x the rate of the new layers.
+    pre = list(model.features.parameters()) if model.backbone != "conv" else []
+    pre_ids = {id(p) for p in pre}
+    lrs = [tc["lr"]] + ([tc["lr"] * tc.get("backbone_lr", 1.0)] if pre else [])
+    groups = [{"params": [p for p in model.parameters() if id(p) not in pre_ids], "lr": lrs[0]}]
+    groups += [{"params": pre, "lr": lrs[1]}] if pre else []
+    opt = torch.optim.AdamW(groups, weight_decay=tc["weight_decay"])
     total = tc["epochs"] * len(train_loader)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=tc["lr"], total_steps=total,
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lrs, total_steps=total,
                                                 pct_start=min(0.3, tc["warmup_steps"] / total), anneal_strategy="cos")
     print(f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M params, {len(train_set)} train / "
           f"{len(val_set)} val pairs, {len(train_loader)} it/epoch", flush=True)

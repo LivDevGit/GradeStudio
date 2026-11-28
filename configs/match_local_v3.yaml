@@ -1,0 +1,41 @@
+# MatchNet-L v3: the pretrained encoder that took GradeNet-L from 27.80 to
+# 28.59 dB (v8). MatchNet-L v2 used the same small conv stem trained from
+# scratch, and stayed visually close to the global transfer it is residual
+# on: it has to recognise sky, skin and foliage in both images to match them
+# region by region. MobileNetV3-Large (dilated, 16x16 at 256 px; torchvision
+# deeplabv3_mobilenet_v3_large backbone) on photo and reference, at half the
+# learning rate of the rest; attention and heads start from v2. Same teacher
+# pairs. v2: 34.71 dB vs the DINOv2 teacher (global transfer 33.28).
+name: match_local_v3
+seed: 0
+residual: true
+
+model:
+  k: 4
+  n_luts: 32
+  lut_size: 33
+  width: 24
+  hidden: 640
+  bins3d: 8
+  grid_bins: 8
+  attn_dim: 96
+  backbone: mbv3l
+
+data:
+  images: unsplash/images_384
+  teacher: unsplash/match_teacher
+  val_samples: 1000
+  batch_size: 32
+  workers: 6
+
+train:
+  epochs: 12
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  warmup_steps: 500
+  lambda_smooth: 1.0e-4
+  lambda_mono: 1.0
+  lambda_grid: 1.0e-3
+  eval_every: 2
+  backbone_lr: 0.5
+  backbone_weights: ~/.cache/torch/hub/checkpoints/deeplabv3_mobilenet_v3_large-fc3c493d.pth

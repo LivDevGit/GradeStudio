@@ -104,7 +104,7 @@ def main() -> None:
     img = {pid: load_rgb(PHOTOS / f"{pid}.jpg").to(dev) for pid in meta}
     gl = load("runs/grade_local_v8/best.pt", LocalGradeNet, dev, cond_dim=len(STYLES))
     v1 = load("runs/grade_v1/best.pt", GradeNet, dev, n_styles=len(STYLES))
-    ml = load("runs/match_local_v2/best.pt", MatchLocalNet, dev)
+    ml = load("runs/match_local_v3/best.pt", MatchLocalNet, dev)
     used = set()
 
     rows, caps = [], []
